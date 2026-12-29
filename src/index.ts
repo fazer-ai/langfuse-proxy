@@ -36,6 +36,7 @@ logger.info(
           "proxyApiKey",
           "anthropicApiKey",
           "geminiApiKey",
+          "deepseekApiKey",
           "langfusePublicKey",
           "langfuseSecretKey",
         ],

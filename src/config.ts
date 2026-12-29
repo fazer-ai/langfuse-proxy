@@ -29,7 +29,7 @@ const CALL_LOG_MODES = ["off", "metrics", "content"] as const;
 type CallLogMode = (typeof CALL_LOG_MODES)[number];
 
 function parseCallLog(raw: string | undefined): CallLogMode {
-  const mode = (raw || "off") as CallLogMode;
+  const mode = (raw?.trim() || "off") as CallLogMode;
   if (!CALL_LOG_MODES.includes(mode)) {
     throw new Error(`CALL_LOG must be one of: ${CALL_LOG_MODES.join(", ")}`);
   }

@@ -12,6 +12,8 @@ import { Elysia } from "elysia";
 import { anthropicController } from "@/api/features/anthropic/anthropic.controller";
 import { geminiController } from "@/api/features/gemini/gemini.controller";
 import { proxyController } from "@/api/features/proxy/proxy.controller";
+import { reportCall } from "@/api/features/proxy/proxy.telemetry";
+import type { ProxyRequestContext } from "@/api/features/proxy/proxy.types";
 import { omitBinary, splitForLog } from "@/api/lib/call-log";
 import logger from "@/api/lib/logger";
 import config from "@/config";
@@ -206,6 +208,249 @@ describe("call log", () => {
       user_id: "tenant-1",
       error: "Upstream connection failed",
     });
+  });
+});
+
+describe("answers that are not a plain finished text", () => {
+  const encoder = new TextEncoder();
+  const sse = (...events: unknown[]) =>
+    events
+      .map((event) =>
+        typeof event === "string" ? event : `data: ${JSON.stringify(event)}`,
+      )
+      .join("\n\n");
+
+  async function report(
+    chunks: string[],
+    ctx: Partial<ProxyRequestContext> = {},
+    failure?: Error,
+  ) {
+    const queue = [...chunks];
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const next = queue.shift();
+        if (next !== undefined) controller.enqueue(encoder.encode(next));
+        else if (failure) controller.error(failure);
+        else controller.close();
+      },
+    });
+    await reportCall(stream, {
+      traceId: "t",
+      startTime: performance.now(),
+      method: "POST",
+      path: "/v1/chat/completions",
+      requestBody: '{"model":"gpt-5.2"}',
+      contentType: "application/json",
+      responseContentType: "text/event-stream",
+      isStreaming: true,
+      statusCode: 200,
+      latencyMs: 1,
+      provider: "openai",
+      ...ctx,
+    });
+    return lines("llm_call")[0];
+  }
+
+  const json = { isStreaming: false, responseContentType: "application/json" };
+  const usage = { prompt_tokens: 1000, completion_tokens: 100 };
+
+  test("an upstream drop is an error with an unknown cost", async () => {
+    const entry = await report(
+      [sse({ model: "gpt-5.2", choices: [{ delta: { content: "meia" } }] })],
+      {},
+      new Error("reset"),
+    );
+    expect(entry).toMatchObject({
+      interrupted: true,
+      is_error: true,
+      unpriced: true,
+      error: "Upstream connection dropped",
+    });
+    expect(contentOf("output")).toBe("meia");
+  });
+
+  test("a consumer that leaves is logged, not counted as an error", async () => {
+    const entry = await report(
+      [],
+      { clientSignal: AbortSignal.abort() },
+      new Error("aborted"),
+    );
+    expect(entry).toMatchObject({
+      interrupted: true,
+      is_error: false,
+      unpriced: true,
+    });
+  });
+
+  test("keeps the final usage of a stream over the size limit", async () => {
+    config.telemetryMaxBodyBytes = 200;
+    const filler = sse({ choices: [{ delta: { content: "x".repeat(150) } }] });
+    const entry = await report([
+      ...Array(1000).fill(`${filler}\n\n`),
+      sse({ model: "gpt-5.2", choices: [], usage }),
+    ]);
+    config.telemetryMaxBodyBytes = original.telemetryMaxBodyBytes;
+    expect(entry).toMatchObject({
+      truncated: true,
+      cost_usd: 0.00315,
+      unpriced: false,
+    });
+  });
+
+  test("a served answer without usage is flagged", async () => {
+    const entry = await report(["{"], json);
+    expect(entry).toMatchObject({ unpriced: true, is_error: false });
+  });
+
+  test("reads the responses API stream", async () => {
+    const entry = await report([
+      sse(
+        { type: "response.output_text.delta", delta: "oi" },
+        {
+          type: "response.completed",
+          response: {
+            model: "gpt-5.2",
+            output: [{ type: "function_call", name: "buscar" }],
+            usage: { input_tokens: 1000, output_tokens: 100 },
+          },
+        },
+      ),
+    ]);
+    expect(entry?.cost_usd).toBe(0.00315);
+    expect(contentOf("output")).toContain("buscar");
+  });
+
+  test("reading a stored answer is not billed again", async () => {
+    const body = JSON.stringify({ model: "gpt-5.2", usage });
+    const entry = await report([body], { ...json, method: "GET" });
+    expect(entry?.unpriced).toBe(false);
+    expect(entry?.cost_usd).toBeUndefined();
+    expect(entry?.input_tokens).toBeUndefined();
+  });
+
+  test.each([
+    ["openai", sse({ error: { message: "overloaded" } })],
+    [
+      "anthropic",
+      'event: error\ndata: {"error":{"type":"overloaded_error","message":"overloaded"}}',
+    ],
+    ["gemini", sse({ error: { message: "overloaded" } })],
+  ] as const)("an error inside a 200 stream: %s", async (provider, body) => {
+    expect(await report([body], { provider })).toMatchObject({
+      status: 200,
+      is_error: true,
+      error: "overloaded",
+    });
+  });
+
+  const args = '{"cidade":"Bauru"}';
+  test.each([
+    [
+      "openai stream",
+      "openai",
+      {},
+      sse(
+        {
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "c1",
+                    function: { name: "buscar", arguments: '{"cidade":' },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        {
+          choices: [
+            {
+              delta: {
+                tool_calls: [{ index: 0, function: { arguments: '"Bauru"}' } }],
+              },
+            },
+          ],
+        },
+      ),
+    ],
+    [
+      "openai json with text",
+      "openai",
+      json,
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: "um momento",
+              tool_calls: [
+                { id: "c1", function: { name: "buscar", arguments: args } },
+              ],
+            },
+          },
+        ],
+      }),
+    ],
+    [
+      "anthropic stream",
+      "anthropic",
+      {},
+      [
+        'event: content_block_start\ndata: {"index":1,"content_block":{"type":"tool_use","id":"c1","name":"buscar"}}',
+        'event: content_block_delta\ndata: {"index":1,"delta":{"type":"input_json_delta","partial_json":"{\\"cidade\\":\\"Bauru\\"}"}}',
+      ].join("\n\n"),
+    ],
+    [
+      "gemini array",
+      "gemini",
+      json,
+      JSON.stringify([
+        {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { functionCall: { name: "buscar", args: JSON.parse(args) } },
+                ],
+              },
+            },
+          ],
+        },
+      ]),
+    ],
+  ] as const)("logs tool calls: %s", async (_, provider, ctx, body) => {
+    await report([body], { ...ctx, provider });
+    const output = JSON.parse(contentOf("output"));
+    expect(output.tool_calls).toHaveLength(1);
+    const [toolCall] = output.tool_calls;
+    expect(toolCall.name).toBe("buscar");
+    const parsed =
+      typeof toolCall.arguments === "string"
+        ? JSON.parse(toolCall.arguments)
+        : toolCall.arguments;
+    expect(parsed).toEqual({ cidade: "Bauru" });
+  });
+
+  test("Gemini: model from the URL and no embedding vectors", async () => {
+    const entry = await report(['{"embedding":{"values":[0.1]}}'], {
+      ...json,
+      provider: "gemini",
+      requestBody: "{}",
+      path: "/v1beta/models/gemini-x:embedContent",
+    });
+    expect(entry?.model).toBe("gemini-x");
+    expect(contentOf("output")).toBe("");
+  });
+
+  test("binary answers stay out of the log", async () => {
+    await report(["\u0000binary"], {
+      isStreaming: false,
+      responseContentType: "audio/mpeg",
+      path: "/v1/audio/speech",
+    });
+    expect(contentOf("output")).toBe("");
   });
 });
 

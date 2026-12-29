@@ -21,6 +21,7 @@ export interface TokenUsage {
 
 const DEFAULT_PRICES: Record<string, ModelPrice> = {
   "gpt-4o": { input: 2.5, cachedInput: 1.25, output: 10 },
+  "gpt-4o-2024-05-13": { input: 5, output: 15 },
   "gpt-4o-mini": { input: 0.15, cachedInput: 0.075, output: 0.6 },
   "gpt-4.1": { input: 2, cachedInput: 0.5, output: 8 },
   "gpt-4.1-mini": { input: 0.4, cachedInput: 0.1, output: 1.6 },
@@ -49,7 +50,7 @@ const PRICE_KEYS = [
 export function parseModelPrices(
   raw: string | undefined,
 ): Record<string, ModelPrice> {
-  if (!raw) return {};
+  if (!raw?.trim()) return {};
   const parsed: unknown = JSON.parse(raw);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("MODEL_PRICES must be a JSON object");

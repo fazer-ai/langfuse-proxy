@@ -169,6 +169,7 @@ export const geminiController = new Elysia().all(
       const code = isTimeout ? "timeout" : "connection_error";
       logger.error({ err, upstreamUrl }, message);
       reportFailedCall({
+        method: request.method,
         traceId,
         sessionId,
         userId,
@@ -216,6 +217,7 @@ export const geminiController = new Elysia().all(
       isStreaming,
       statusCode: upstreamRes.status,
       latencyMs,
+      clientSignal: request.signal,
       provider: "gemini",
     };
     reportCall(telemetryStream, ctx).catch((err) =>

@@ -161,6 +161,7 @@ export const anthropicController = new Elysia({ prefix: "/v1" }).all(
       const code = isTimeout ? "timeout" : "connection_error";
       logger.error({ err, upstreamUrl }, message);
       reportFailedCall({
+        method: request.method,
         traceId,
         sessionId,
         userId,
@@ -208,6 +209,7 @@ export const anthropicController = new Elysia({ prefix: "/v1" }).all(
       isStreaming,
       statusCode: upstreamRes.status,
       latencyMs,
+      clientSignal: request.signal,
       provider: "anthropic",
     };
     reportCall(telemetryStream, ctx).catch((err) =>

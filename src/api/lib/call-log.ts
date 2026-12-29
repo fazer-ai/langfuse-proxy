@@ -80,10 +80,16 @@ function logContent(callId: string, kind: "input" | "output", value: unknown) {
   });
 }
 
-function requestedModel(input: unknown): string | null {
+function requestedModel(input: unknown, path: string): string | null {
   const model = (input as { model?: unknown } | undefined)?.model;
-  return typeof model === "string" ? model : null;
+  if (typeof model === "string") return model;
+  // Gemini names the model in the URL
+  return path.match(/\/models\/([^:/]+):/)?.[1] ?? null;
 }
+
+const FREE_ENDPOINTS =
+  /\/(files|uploads|moderations|vector_stores|count_tokens|input_tokens)\b|:countTokens$/;
+const EMBEDDINGS = /\/embeddings$|:(batchE|e)mbedContents?$/;
 
 export interface CallLogEntry {
   ctx: Pick<ProxyRequestContext, "traceId" | "path"> &
@@ -93,6 +99,7 @@ export interface CallLogEntry {
   output?: unknown;
   durationMs: number;
   truncated?: boolean;
+  interrupted?: boolean;
   isError: boolean;
   error?: string;
 }
@@ -106,9 +113,18 @@ export function logCall(entry: CallLogEntry): void {
   const { ctx, input, parsed } = entry;
   // The consumer picks x-request-id, so two calls may share one.
   const callId = crypto.randomUUID();
-  const model = parsed?.model ?? requestedModel(input);
-  const usage = normalizeUsage(parsed?.usage ?? null, ctx.provider);
-  const cost = computeCostUsd(model, usage, config.modelPrices);
+  const model = parsed?.model ?? requestedModel(input, ctx.path);
+  // Only a POST generates: reading a stored response returns its old usage.
+  const generates = ctx.method === "POST" && !FREE_ENDPOINTS.test(ctx.path);
+  const usage = generates
+    ? normalizeUsage(parsed?.usage ?? null, ctx.provider)
+    : null;
+  // A call cut midway carries partial usage at best.
+  const isPartial = entry.interrupted || Boolean(parsed?.error);
+  const cost = isPartial
+    ? null
+    : computeCostUsd(model, usage, config.modelPrices);
+  const wasServed = ctx.statusCode !== undefined && ctx.statusCode < 400;
   const metadata = ctx.langfuseMetadata;
 
   logger.info(
@@ -119,6 +135,7 @@ export function logCall(entry: CallLogEntry): void {
       session_id: clip(ctx.sessionId, MAX_FIELD_CHARS),
       user_id: clip(ctx.userId, MAX_FIELD_CHARS),
       provider: ctx.provider,
+      method: ctx.method,
       path: clip(ctx.path, MAX_FIELD_CHARS),
       model: clip(model, MAX_FIELD_CHARS),
       status: ctx.statusCode ?? 0,
@@ -134,9 +151,10 @@ export function logCall(entry: CallLogEntry): void {
       output_tokens: usage?.outputTokens,
       audio_seconds: usage?.audioSeconds || undefined,
       cost_usd: cost ?? undefined,
-      // Usage without a price is a gap in the cost total, not a free call.
-      unpriced: usage !== null && cost === null,
+      // A served call with no cost is a gap in the total, not a free call.
+      unpriced: generates && wasServed && cost === null,
       truncated: entry.truncated || undefined,
+      interrupted: entry.interrupted || undefined,
       metadata:
         metadata && encodedBytes(metadata) <= MAX_METADATA_BYTES
           ? metadata
@@ -148,7 +166,7 @@ export function logCall(entry: CallLogEntry): void {
   if (config.callLog !== "content") return;
   logContent(callId, "input", input);
   // Embedding vectors are large and nobody reads them.
-  if (!ctx.path.includes("/embeddings") || entry.isError) {
+  if (!EMBEDDINGS.test(ctx.path) || entry.isError) {
     logContent(callId, "output", entry.output);
   }
 }

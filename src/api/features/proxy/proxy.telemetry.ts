@@ -11,6 +11,7 @@ import { getLangfuseClient } from "@/api/lib/langfuse";
 import config from "@/config";
 import {
   consumeStream,
+  errorMessage,
   parseJSONResponse,
   parseSSEResponse,
 } from "./proxy.stream";
@@ -108,7 +109,7 @@ export async function reportCall(
     return;
   }
 
-  const { text, truncated } = await consumeStream(
+  const { text, tail, truncated, interrupted } = await consumeStream(
     telemetryStream,
     config.telemetryMaxBodyBytes,
   );
@@ -117,9 +118,12 @@ export async function reportCall(
   const isJsonResponse =
     ctx.responseContentType.includes("application/json") || ctx.isStreaming;
 
-  const isError = ctx.statusCode >= 400;
+  const isHttpError = ctx.statusCode >= 400;
   const parsed = isJsonResponse
-    ? selectParser(ctx.provider, ctx.isStreaming)(text)
+    ? selectParser(
+        ctx.provider,
+        ctx.isStreaming,
+      )(ctx.isStreaming && tail ? `${text}\n${tail}` : text)
     : { model: null, content: null, usage: null, raw: null };
 
   let input: unknown;
@@ -129,22 +133,37 @@ export async function reportCall(
     /* non-JSON request body */
   }
 
-  const errorMessage =
-    isError && parsed.raw
-      ? (parsed.raw as Record<string, Record<string, string>>)?.error?.message
-      : undefined;
+  const isTextResponse = /^text\/(?!event-stream)/.test(
+    ctx.responseContentType,
+  );
+  // The consumer leaving is not a failure, the upstream dropping is.
+  const clientLeft = interrupted && ctx.clientSignal?.aborted === true;
+  const isError =
+    isHttpError || Boolean(parsed.error) || (interrupted && !clientLeft);
+  const failure = isHttpError
+    ? (errorMessage((parsed.raw as { error?: unknown } | null)?.error) ??
+      `HTTP ${ctx.statusCode}`)
+    : (parsed.error ??
+      (interrupted
+        ? clientLeft
+          ? "Client disconnected"
+          : "Upstream connection dropped"
+        : undefined));
 
-  const output = isError ? parsed.raw : (parsed.content ?? parsed.raw);
+  const output = isHttpError ? parsed.raw : (parsed.content ?? parsed.raw);
 
   logCall({
     ctx,
     input,
     parsed,
-    output: output ?? (isError ? text : undefined),
+    output: parsed.toolCalls?.length
+      ? { content: parsed.content, tool_calls: parsed.toolCalls }
+      : (output ?? (isTextResponse ? text : undefined)),
     durationMs: totalDurationMs,
     truncated,
+    interrupted,
     isError,
-    error: errorMessage,
+    error: failure,
   });
   if (!langfuse) return;
 
@@ -174,9 +193,7 @@ export async function reportCall(
     model: parsed.model || undefined,
     input,
     output,
-    ...(isError
-      ? { level: "ERROR" as const, statusMessage: errorMessage }
-      : {}),
+    ...(isError ? { level: "ERROR" as const, statusMessage: failure } : {}),
     usageDetails: (parsed.usage as Record<string, number>) ?? undefined,
     startTime: new Date(Date.now() - totalDurationMs),
     endTime: new Date(),
@@ -199,6 +216,7 @@ export function reportFailedCall(
     | "startTime"
     | "path"
     | "requestBody"
+    | "method"
     | "provider"
   > & { error: string },
 ): void {

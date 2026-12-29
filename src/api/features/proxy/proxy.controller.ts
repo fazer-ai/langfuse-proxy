@@ -207,6 +207,7 @@ function createOpenAICompatibleProxy({
         const code = isTimeout ? "timeout" : "connection_error";
         logger.error({ err, upstreamUrl }, message);
         reportFailedCall({
+          method: request.method,
           traceId,
           sessionId,
           userId,
@@ -258,6 +259,7 @@ function createOpenAICompatibleProxy({
         isStreaming,
         statusCode: upstreamRes.status,
         latencyMs,
+        clientSignal: request.signal,
         provider,
       };
       reportCall(telemetryStream, ctx).catch((err) =>
