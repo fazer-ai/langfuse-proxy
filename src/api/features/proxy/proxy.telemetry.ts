@@ -100,6 +100,21 @@ function selectParser(
   }
 }
 
+/**
+ * Completes a stream cut by the size limit with what its last events say. The
+ * text stays the clean start of the answer: the middle is gone.
+ */
+function addTail(parsed: ParsedResponse, tail: ParsedResponse): void {
+  parsed.model ??= tail.model;
+  parsed.serviceTier = tail.serviceTier ?? parsed.serviceTier;
+  parsed.error ??= tail.error;
+  if (tail.usage) parsed.usage = { ...parsed.usage, ...tail.usage };
+  if (tail.raw) {
+    parsed.raw = tail.raw;
+    parsed.content = null;
+  }
+}
+
 export async function reportCall(
   telemetryStream: ReadableStream<Uint8Array>,
   ctx: ProxyRequestContext,
@@ -121,15 +136,18 @@ export async function reportCall(
     ctx.responseContentType.includes("application/json") || ctx.isStreaming;
 
   const isHttpError = ctx.statusCode >= 400;
-  const parsed = isJsonResponse
-    ? selectParser(
-        ctx.provider,
-        ctx.isStreaming,
-      )(ctx.isStreaming && tail ? `${text}\n${tail}` : text)
+  const parse = selectParser(ctx.provider, ctx.isStreaming);
+  const parsed: ParsedResponse = isJsonResponse
+    ? parse(text)
     : { model: null, content: null, usage: null, raw: null };
-
-  if (!parsed.usage && !ctx.isStreaming && tail) {
-    parsed.usage = usageFromTail(tail);
+  if (isJsonResponse && tail) {
+    if (ctx.isStreaming) addTail(parsed, parse(tail));
+    else {
+      parsed.usage ??= usageFromTail(tail);
+      parsed.serviceTier ??= `${text}${tail}`.match(
+        /"service_tier"\s*:\s*"(\w+)"/,
+      )?.[1];
+    }
   }
 
   let input: unknown;

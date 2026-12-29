@@ -8,6 +8,10 @@ export interface ModelPrice {
   /** Anthropic one-hour cache, dearer than the five-minute one. */
   cacheWrite1h?: number;
   output?: number;
+  audioInput?: number;
+  audioOutput?: number;
+  imageInput?: number;
+  imageOutput?: number;
   audioMinute?: number;
 }
 
@@ -19,6 +23,13 @@ export interface TokenUsage {
   cacheWrite1hTokens: number;
   /** Includes reasoning tokens. */
   outputTokens: number;
+  /** Tokens billed at a rate of their own, not counted in the ones above. */
+  audioInputTokens?: number;
+  audioOutputTokens?: number;
+  imageInputTokens?: number;
+  imageOutputTokens?: number;
+  /** Cached audio or image: no key prices them, so the cost is unknown. */
+  cachedMediaTokens?: number;
   audioSeconds: number;
 }
 
@@ -47,6 +58,10 @@ const PRICE_KEYS = [
   "cacheWrite",
   "cacheWrite1h",
   "output",
+  "audioInput",
+  "audioOutput",
+  "imageInput",
+  "imageOutput",
   "audioMinute",
 ];
 
@@ -84,6 +99,30 @@ function nested(usage: Record<string, unknown>, key: string, field: string) {
   return num((usage[key] as Record<string, unknown> | undefined)?.[field]);
 }
 
+/** Reads a field from whichever details object the API uses. */
+function detail(
+  usage: Record<string, unknown>,
+  side: "input" | "output",
+  field: string,
+) {
+  const keys =
+    side === "input"
+      ? ["prompt_tokens_details", "input_tokens_details", "input_token_details"]
+      : [
+          "completion_tokens_details",
+          "output_tokens_details",
+          "output_token_details",
+        ];
+  return Math.max(...keys.map((key) => nested(usage, key, field)));
+}
+
+function modality(details: unknown, name: string): number {
+  if (!Array.isArray(details)) return 0;
+  return details
+    .filter((item) => item?.modality === name)
+    .reduce((total, item) => total + num(item.tokenCount), 0);
+}
+
 /** Reads the usage object of any supported provider into disjoint buckets. */
 export function normalizeUsage(
   usage: ParsedResponse["usage"],
@@ -111,34 +150,76 @@ export function normalizeUsage(
   }
 
   if (provider === "gemini") {
+    // Text, image, video and document input share one rate, audio has another.
     const cached = num(usage.cachedContentTokenCount);
+    const cachedAudio = modality(usage.cacheTokensDetails, "AUDIO");
+    const audioIn = Math.max(
+      0,
+      modality(usage.promptTokensDetails, "AUDIO") - cachedAudio,
+    );
+    const audioOut = modality(usage.candidatesTokensDetails, "AUDIO");
+    const imageOut = modality(usage.candidatesTokensDetails, "IMAGE");
     return {
       inputTokens:
-        Math.max(0, num(usage.promptTokenCount) - cached) +
+        Math.max(0, num(usage.promptTokenCount) - cached - audioIn) +
         num(usage.toolUsePromptTokenCount),
-      cachedInputTokens: cached,
+      cachedInputTokens: Math.max(0, cached - cachedAudio),
       cacheWriteTokens: 0,
       cacheWrite1hTokens: 0,
       outputTokens:
-        num(usage.candidatesTokenCount) + num(usage.thoughtsTokenCount),
+        Math.max(0, num(usage.candidatesTokenCount) - audioOut - imageOut) +
+        num(usage.thoughtsTokenCount),
       audioSeconds: 0,
+      audioInputTokens: audioIn || undefined,
+      audioOutputTokens: audioOut || undefined,
+      imageOutputTokens: imageOut || undefined,
+      cachedMediaTokens: cachedAudio || undefined,
     };
   }
 
   // OpenAI-compatible: chat completions and embeddings use prompt_tokens, the
   // responses and transcription APIs use input_tokens.
-  const input = num(usage.prompt_tokens) || num(usage.input_tokens);
+  const output = num(usage.completion_tokens) || num(usage.output_tokens);
+  const audioSeconds = num(usage.seconds);
+  let input = num(usage.prompt_tokens) || num(usage.input_tokens);
+  // Some embedding and rerank APIs report the total alone.
+  if (!input && !output && !audioSeconds) input = num(usage.total_tokens);
+
   const cached =
-    nested(usage, "prompt_tokens_details", "cached_tokens") ||
-    nested(usage, "input_tokens_details", "cached_tokens") ||
+    detail(usage, "input", "cached_tokens") ||
     num(usage.prompt_cache_hit_tokens);
+  const cachedDetails = ["prompt_tokens_details", "input_tokens_details"].map(
+    (key) =>
+      (usage[key] as Record<string, unknown> | undefined)
+        ?.cached_tokens_details as Record<string, unknown> | undefined,
+  );
+  const cachedOf = (field: string) =>
+    Math.max(...cachedDetails.map((item) => num(item?.[field])));
+  const cachedAudio = cachedOf("audio_tokens");
+  const cachedImage = cachedOf("image_tokens");
+  const cachedMedia = cachedAudio + cachedImage;
+  const audioIn = Math.max(
+    0,
+    detail(usage, "input", "audio_tokens") - cachedAudio,
+  );
+  const imageIn = Math.max(
+    0,
+    detail(usage, "input", "image_tokens") - cachedImage,
+  );
+  const audioOut = detail(usage, "output", "audio_tokens");
+  const imageOut = detail(usage, "output", "image_tokens");
   return {
-    inputTokens: Math.max(0, input - cached),
-    cachedInputTokens: cached,
+    inputTokens: Math.max(0, input - cached - audioIn - imageIn),
+    cachedInputTokens: Math.max(0, cached - cachedMedia),
     cacheWriteTokens: 0,
     cacheWrite1hTokens: 0,
-    outputTokens: num(usage.completion_tokens) || num(usage.output_tokens),
-    audioSeconds: num(usage.seconds),
+    outputTokens: Math.max(0, output - audioOut - imageOut),
+    audioSeconds,
+    audioInputTokens: audioIn || undefined,
+    audioOutputTokens: audioOut || undefined,
+    imageInputTokens: imageIn || undefined,
+    imageOutputTokens: imageOut || undefined,
+    cachedMediaTokens: cachedMedia || undefined,
   };
 }
 
@@ -146,8 +227,8 @@ function findPrice(
   model: string,
   overrides: Record<string, ModelPrice>,
 ): ModelPrice | undefined {
-  // gpt-5.2-2025-12-11 is priced as gpt-5.2
-  const undated = model.replace(/-\d{4}-\d{2}-\d{2}$/, "");
+  // gpt-5.2-2025-12-11 is priced as gpt-5.2, claude-x-20250929 as claude-x
+  const undated = model.replace(/-(\d{4}-\d{2}-\d{2}|\d{8})$/, "");
   return (
     overrides[model] ??
     overrides[undated] ??
@@ -216,8 +297,15 @@ export function computeCostUsd(
     [usage.cacheWriteTokens / 1e6, price.cacheWrite],
     [usage.cacheWrite1hTokens / 1e6, price.cacheWrite1h],
     [usage.outputTokens / 1e6, price.output],
+    [(usage.audioInputTokens ?? 0) / 1e6, price.audioInput],
+    [(usage.audioOutputTokens ?? 0) / 1e6, price.audioOutput],
+    [(usage.imageInputTokens ?? 0) / 1e6, price.imageInput],
+    [(usage.imageOutputTokens ?? 0) / 1e6, price.imageOutput],
+    [usage.cachedMediaTokens ?? 0, undefined],
     [usage.audioSeconds / 60, price.audioMinute],
   ];
+  // Usage in a shape this code does not read is a gap, not a free call.
+  if (buckets.every(([quantity]) => quantity === 0)) return null;
   let total = 0;
   for (const [quantity, unitPrice] of buckets) {
     if (quantity === 0) continue;

@@ -38,6 +38,14 @@ export function splitForLog(text: string, maxBytes = MAX_PART_BYTES): string[] {
       size = Math.floor(size / 2);
       part = text.slice(offset, offset + size);
     }
+    // Each part is decoded on its own, so a surrogate pair cannot be cut.
+    if (
+      part.length > 1 &&
+      offset + part.length < text.length &&
+      /[\uD800-\uDBFF]$/.test(part)
+    ) {
+      part = part.slice(0, -1);
+    }
     parts.push(part);
     offset += part.length;
   }
@@ -92,10 +100,12 @@ function requestedModel(input: unknown, path: string): string | null {
   return path.match(/\/models\/([^:/]+):/)?.[1] ?? null;
 }
 
-// The catch-all also forwards reads and management calls, and those answer with
-// the stored object and its old usage. Only these endpoints bill a call.
+// The catch-all also forwards reads and management calls. These endpoints bill.
 const GENERATES =
-  /\/(chat\/completions|completions|responses|responses\/compact|messages|embeddings|rerank|audio\/(speech|transcriptions|translations)|images\/(generations|edits|variations)|videos|threads\/([^/]+\/)?runs)\/?$|:(streamGenerateContent|generateContent|embedContent|batchEmbedContents|predict|predictLongRunning)$/;
+  /\/(chat\/completions|completions|responses|responses\/compact|embeddings|rerank|audio\/(speech|transcriptions|translations)|images\/(generations|edits|variations)|videos|videos\/(edits|extensions)|videos\/[^/]+\/remix|threads\/([^/]+\/)?runs|threads\/[^/]+\/runs\/[^/]+\/submit_tool_outputs|batches|interactions)\/?$|(?<!\/threads\/[^/]+)\/messages\/?$|:(streamGenerateContent|generateContent|batchGenerateContent|embedContent|batchEmbedContents|asyncBatchEmbedContent|predict|predictLongRunning)$/;
+// These answer with an object stored earlier, whose usage was already counted.
+const STORED =
+  /\/(chat\/completions|threads\/[^/]+\/runs)\/[^/]+(\/cancel)?\/?$|\/(responses|batches|interactions)\/[^/]+\/cancel\/?$/;
 const EMBEDDINGS = /\/embeddings$|:(batchE|e)mbedContents?$/;
 
 export interface CallLogEntry {
@@ -121,7 +131,11 @@ export function logCall(entry: CallLogEntry): void {
   // The consumer picks x-request-id, so two calls may share one.
   const callId = crypto.randomUUID();
   const model = parsed?.model ?? requestedModel(input, ctx.path);
-  const generates = ctx.method === "POST" && GENERATES.test(ctx.path);
+  // Any other POST that reports usage is billed too, just by an unknown path.
+  const generates =
+    ctx.method === "POST" &&
+    (GENERATES.test(ctx.path) ||
+      (Boolean(parsed?.usage) && !STORED.test(ctx.path)));
   const usage = generates
     ? normalizeUsage(parsed?.usage ?? null, ctx.provider)
     : null;
@@ -162,6 +176,11 @@ export function logCall(entry: CallLogEntry): void {
         ? usage.cacheWriteTokens + usage.cacheWrite1hTokens
         : undefined,
       output_tokens: usage?.outputTokens,
+      audio_input_tokens: usage?.audioInputTokens,
+      audio_output_tokens: usage?.audioOutputTokens,
+      image_input_tokens: usage?.imageInputTokens,
+      image_output_tokens: usage?.imageOutputTokens,
+      cached_media_tokens: usage?.cachedMediaTokens,
       audio_seconds: usage?.audioSeconds || undefined,
       cost_usd: cost ?? undefined,
       // A served call with no cost is a gap in the total, not a free call.

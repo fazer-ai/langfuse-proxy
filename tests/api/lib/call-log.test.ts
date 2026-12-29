@@ -464,8 +464,7 @@ describe("answers that are not a plain finished text", () => {
     "/v1/chat/completions/chatcmpl-1",
     "/v1/threads/t1/runs/r1",
     "/v1/responses/r1/cancel",
-    "/v1/fine_tuning/jobs",
-    "/v1beta/models/gemini-x:countTokens",
+    "/v1/batches/b1/cancel",
   ])("a management POST is not billed: %s", async (path) => {
     const body = JSON.stringify({ model: "gpt-5.2", usage });
     const entry = await report([body], { ...json, path });
@@ -536,6 +535,52 @@ describe("answers that are not a plain finished text", () => {
     );
   });
 
+  test("a cut stream keeps the clean start of the answer", async () => {
+    config.telemetryMaxBodyBytes = 200;
+    const chunk = (content: string) =>
+      `${sse({ choices: [{ delta: { content } }] })}\n\n`;
+    const entry = await report([
+      chunk("inicio"),
+      ...Array(1000).fill(chunk("x".repeat(150))),
+      chunk("fim"),
+      sse({ model: "gpt-5.2", service_tier: "flex", choices: [], usage }),
+    ]);
+    config.telemetryMaxBodyBytes = original.telemetryMaxBodyBytes;
+    expect(contentOf("output")).toBe("inicio");
+    expect(entry).toMatchObject({ unpriced: true, input_tokens: 1000 });
+  });
+
+  test("an unknown endpoint that reports usage is never silent", async () => {
+    const body = JSON.stringify({ model: "novo", usage });
+    const entry = await report([body], { ...json, path: "/v1/novidade" });
+    expect(entry).toMatchObject({ unpriced: true, input_tokens: 1000 });
+  });
+
+  test.each([
+    ["/v1/threads/t1/messages", false],
+    ["/v1/fine_tuning/jobs", false],
+    ["/v1/messages/count_tokens", false],
+    ["/v1beta/models/gemini-x:countTokens", false],
+    ["/v1/messages", true],
+    ["/v1/videos/v1/remix", true],
+    ["/v1/threads/t1/runs/r1/submit_tool_outputs", true],
+    ["/v1beta/interactions", true],
+    ["/v1beta/models/gemini-x:batchGenerateContent", true],
+  ])("without usage, %s is a gap: %p", async (path, unpriced) => {
+    expect((await report(["{}"], { ...json, path }))?.unpriced).toBe(unpriced);
+  });
+
+  test("a healthy job with an empty error is not a failure", async () => {
+    for (const error of [{}, { code: null, message: null }]) {
+      const entry = await report([JSON.stringify({ error })], {
+        ...json,
+        path: "/v1/fine_tuning/jobs",
+      });
+      expect(entry).toMatchObject({ is_error: false, unpriced: false });
+      info.mockClear();
+    }
+  });
+
   test("keeps the message of a Gemini error sent as an array", async () => {
     const entry = await report(['[{"error":{"message":"quota"}}]'], {
       ...json,
@@ -598,7 +643,8 @@ describe("splitForLog", () => {
         12_000,
       );
     }
-    const decoded = parts.map((part) => JSON.parse(JSON.stringify(part)));
+    // Decoded one by one, as a log collector does
+    const decoded = parts.map((part) => Buffer.from(part, "utf8").toString());
     expect(decoded.join("")).toBe(text);
   });
 });

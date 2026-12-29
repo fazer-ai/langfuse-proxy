@@ -258,7 +258,7 @@ Leave `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` empty to disable telemetry
 
 ## Call log
 
-`CALL_LOG` writes one JSON line per request to stdout, so a log stack such as Loki and Grafana can show cost, latency and errors. It works with or without Langfuse, and needs `LOG_LEVEL` at `info` or lower.
+`CALL_LOG` writes one JSON line per request to stdout, so a log stack such as Loki and Grafana can show cost, latency and errors. It works with or without Langfuse, and needs `NODE_ENV=production` (any other value prints colored text, and also writes to files under `logs/`) and `LOG_LEVEL` at `info` or lower.
 
 - `metrics`: an `llm_call` line with user, model, status, error, `duration_ms`, `ttfb_ms`, tokens and `cost_usd`. No prompt and no answer.
 - `content`: the same line, plus the prompt and the answer in `llm_content` lines tied by `call_id`. Docker splits log lines at 16 KB, so long text goes out in numbered parts (`part`, `parts`). Inline images, audio and embedding vectors are left out. **This writes your users' messages to the logs.**
@@ -269,7 +269,7 @@ Cost comes from a built-in price table. A call whose cost cannot be known (a mod
 MODEL_PRICES={"my-model":{"input":1,"cachedInput":0.1,"cacheWrite":1.25,"output":4}}
 ```
 
-Only endpoints that generate are priced: reading or updating a stored answer has no cost, tokens or `unpriced`. A kind of token the call used and the price does not list (`cachedInput`, `cacheWrite`, `cacheWrite1h`) also makes it `unpriced`.
+Only calls that generate are priced: reading or updating a stored answer has no cost, tokens or `unpriced`. A kind of token the call used and the price does not list (`cachedInput`, `cacheWrite`, `cacheWrite1h`, `audioInput`, `audioOutput`, `imageInput`, `imageOutput`) also makes it `unpriced`.
 
 Prices are USD per one million tokens, except `audioMinute`, in USD per minute of audio.
 

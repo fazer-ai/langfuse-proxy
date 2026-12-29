@@ -54,6 +54,8 @@ export async function consumeStream(
 export function errorMessage(error: unknown): string | undefined {
   if (!error) return undefined;
   if (typeof error === "string") return error;
+  // Healthy job objects carry an `error` whose fields are all null
+  if (Object.values(error).every((value) => value === null)) return undefined;
   const { message, type } = error as { message?: unknown; type?: unknown };
   if (typeof message === "string" && message) return message;
   return typeof type === "string" ? type : "Unknown error";
@@ -144,17 +146,23 @@ export function parseSSEEvents(raw: string): unknown[] {
   });
 }
 
-/** `usage` closes the body, so it survives in the tail of a cut JSON answer. */
+/** The usage object of a JSON answer cut by the size limit, from its end. */
 export function usageFromTail(tail: string): ParsedResponse["usage"] {
-  const match = tail.match(
-    /"usage"\s*:\s*(\{(?:[^{}]|\{[^{}]*\})*\})[^{}]*\}\s*$/,
-  );
-  if (!match?.[1]) return null;
-  try {
-    return JSON.parse(match[1]);
-  } catch {
-    return null;
+  const start = [...tail.matchAll(/"usage(?:Metadata)?"\s*:\s*(?=\{)/g)].at(-1);
+  if (!start) return null;
+  const from = start.index + start[0].length;
+  let depth = 0;
+  for (let end = from; end < tail.length; end++) {
+    if (tail[end] === "{") depth++;
+    if (tail[end] === "}" && --depth === 0) {
+      try {
+        return JSON.parse(tail.slice(from, end + 1));
+      } catch {
+        return null;
+      }
+    }
   }
+  return null;
 }
 
 export function parseJSONResponse(raw: string): ParsedResponse {

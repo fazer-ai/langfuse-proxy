@@ -82,9 +82,8 @@ export function parseGeminiJSONResponse(raw: string): ParsedResponse {
 
     // streamGenerateContent without alt=sse answers with an array of chunks
     if (Array.isArray(data)) {
-      return parseGeminiSSEResponse(
-        data.map((chunk) => `data: ${JSON.stringify(chunk)}`).join("\n"),
-      );
+      const chunks = data.map((chunk) => `data: ${JSON.stringify(chunk)}`);
+      return { ...parseGeminiSSEResponse(chunks.join("\n")), raw: data };
     }
 
     const parts = data.candidates?.[0]?.content?.parts;

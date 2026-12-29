@@ -161,3 +161,67 @@ describe("cache writes", () => {
     expect(computeCostUsd("m", usage, { m: { input: 1 } })).toBeNull();
   });
 });
+
+describe("tokens with a rate of their own", () => {
+  const m = { input: 1, cachedInput: 0.1, output: 2 };
+  const gemini = {
+    promptTokenCount: 1_000_000,
+    promptTokensDetails: [
+      { modality: "TEXT", tokenCount: 100_000 },
+      { modality: "AUDIO", tokenCount: 900_000 },
+    ],
+    candidatesTokenCount: 1_000_000,
+    candidatesTokensDetails: [{ modality: "IMAGE", tokenCount: 1_000_000 }],
+  };
+  const openai = {
+    prompt_tokens: 1_000_000,
+    prompt_tokens_details: { audio_tokens: 900_000, cached_tokens: 0 },
+    completion_tokens: 1_000_000,
+    completion_tokens_details: { audio_tokens: 1_000_000 },
+  };
+
+  test.each([
+    ["gemini", gemini, { audioInput: 3, imageOutput: 30 }, 32.8],
+    ["openai", openai, { audioInput: 3, audioOutput: 30 }, 32.8],
+  ] as const)("%s", (provider, usage, extra, cost) => {
+    const buckets = normalizeUsage(usage, provider);
+    expect(computeCostUsd("m", buckets, { m })).toBeNull();
+    expect(computeCostUsd("m", buckets, { m: { ...m, ...extra } })).toBe(cost);
+  });
+
+  test("cached audio is unknown", () => {
+    const buckets = normalizeUsage(
+      {
+        prompt_tokens: 100,
+        prompt_tokens_details: {
+          audio_tokens: 50,
+          cached_tokens: 50,
+          cached_tokens_details: { audio_tokens: 50 },
+        },
+      },
+      "openai",
+    );
+    expect(buckets).toMatchObject({ inputTokens: 50, cachedInputTokens: 0 });
+    expect(computeCostUsd("m", buckets, { m })).toBeNull();
+  });
+});
+
+describe("usage this code does not know", () => {
+  test("a lone total is input", () => {
+    const usage = normalizeUsage({ total_tokens: 1_000_000 }, "openai");
+    expect(computeCostUsd("m", usage, { m: { input: 0.05 } })).toBe(0.05);
+  });
+
+  test("no recognized token is unknown, never zero", () => {
+    for (const provider of ["openai", "anthropic", "gemini"]) {
+      const usage = normalizeUsage({ search_units: 1 }, provider);
+      expect(computeCostUsd("m", usage, { m: { input: 1 } })).toBeNull();
+    }
+  });
+
+  test("a compact date is priced as the undated model", () => {
+    const usage = normalizeUsage({ input_tokens: 1_000_000 }, "anthropic");
+    const prices = { "claude-x": { input: 3 } };
+    expect(computeCostUsd("claude-x-20250929", usage, prices)).toBe(3);
+  });
+});
