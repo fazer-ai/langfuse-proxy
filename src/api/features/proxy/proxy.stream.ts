@@ -70,6 +70,7 @@ export function parseSSEResponse(raw: string): ParsedResponse {
   let model: string | null = null;
   let usage: ParsedResponse["usage"] = null;
   let error: string | undefined;
+  let serviceTier: string | undefined;
   let finalResponse: unknown = null;
   const contentParts: string[] = [];
   const toolCalls = new Map<number, ToolCall & { arguments: string }>();
@@ -81,6 +82,11 @@ export function parseSSEResponse(raw: string): ParsedResponse {
       if (!model && chunk.model) model = chunk.model;
       const delta = chunk.choices?.[0]?.delta;
       if (delta?.content) contentParts.push(delta.content);
+      // Legacy completions
+      const text = chunk.choices?.[0]?.text;
+      if (typeof text === "string") contentParts.push(text);
+      serviceTier =
+        chunk.service_tier ?? chunk.response?.service_tier ?? serviceTier;
       for (const call of (delta?.tool_calls ?? []) as OpenAIToolCall[]) {
         const index = call.index ?? 0;
         const current = toolCalls.get(index) ?? { arguments: "" };
@@ -95,7 +101,10 @@ export function parseSSEResponse(raw: string): ParsedResponse {
 
       // Responses API: typed events, with the whole object in the last one
       if (chunk.type === "error") error ??= errorMessage(chunk);
-      if (chunk.type === "response.output_text.delta") {
+      if (
+        chunk.type === "response.output_text.delta" ||
+        chunk.type === "transcript.text.delta"
+      ) {
         contentParts.push(chunk.delta);
       }
       if (chunk.response) {
@@ -118,8 +127,34 @@ export function parseSSEResponse(raw: string): ParsedResponse {
     usage,
     raw: finalResponse,
     toolCalls: [...toolCalls.values()],
+    serviceTier,
     error,
   };
+}
+
+/** Every event of a stream, for answers no parser knows how to read. */
+export function parseSSEEvents(raw: string): unknown[] {
+  return raw.split("\n").flatMap((line) => {
+    if (!line.startsWith("data: ") || line === "data: [DONE]") return [];
+    try {
+      return [JSON.parse(line.slice(6))];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** `usage` closes the body, so it survives in the tail of a cut JSON answer. */
+export function usageFromTail(tail: string): ParsedResponse["usage"] {
+  const match = tail.match(
+    /"usage"\s*:\s*(\{(?:[^{}]|\{[^{}]*\})*\})[^{}]*\}\s*$/,
+  );
+  if (!match?.[1]) return null;
+  try {
+    return JSON.parse(match[1]);
+  } catch {
+    return null;
+  }
 }
 
 export function parseJSONResponse(raw: string): ParsedResponse {
@@ -134,6 +169,7 @@ export function parseJSONResponse(raw: string): ParsedResponse {
         null,
       usage: data.usage || null,
       raw: data,
+      serviceTier: data.service_tier ?? undefined,
       toolCalls: ((message?.tool_calls ?? []) as OpenAIToolCall[]).map(
         (call) => ({
           id: call.id,

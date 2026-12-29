@@ -217,6 +217,8 @@ function createOpenAICompatibleProxy({
           path: requestPath,
           requestBody: bodyTextForTelemetry || "",
           error: message,
+          isTimeout,
+          clientSignal: request.signal,
         });
         return jsonError(message, "server_error", code, 502);
       }

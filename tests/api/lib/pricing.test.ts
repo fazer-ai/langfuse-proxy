@@ -55,6 +55,7 @@ describe("normalizeUsage", () => {
       inputTokens: 10,
       cachedInputTokens: 90,
       cacheWriteTokens: 5,
+      cacheWrite1hTokens: 0,
       outputTokens: 3,
     });
   });
@@ -83,6 +84,7 @@ describe("computeCostUsd", () => {
     inputTokens: 424,
     cachedInputTokens: 26112,
     cacheWriteTokens: 0,
+    cacheWrite1hTokens: 0,
     outputTokens: 118,
     audioSeconds: 0,
   };
@@ -133,5 +135,29 @@ describe("parseModelPrices", () => {
     '{"m":{"input":-1}}',
   ])("rejects %s", (raw) => {
     expect(() => parseModelPrices(raw)).toThrow();
+  });
+});
+
+describe("cache writes", () => {
+  const usage = normalizeUsage(
+    {
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_creation_input_tokens: 3_000_000,
+      cache_creation: { ephemeral_1h_input_tokens: 1_000_000 },
+    },
+    "anthropic",
+  );
+
+  test("the one-hour cache has its own price", () => {
+    const m = { input: 1, cacheWrite: 1.25, cacheWrite1h: 2 };
+    expect(computeCostUsd("m", usage, { m })).toBe(4.5);
+  });
+
+  test("a missing price is unknown, not the input price", () => {
+    expect(
+      computeCostUsd("m", usage, { m: { input: 1, cacheWrite: 1.25 } }),
+    ).toBeNull();
+    expect(computeCostUsd("m", usage, { m: { input: 1 } })).toBeNull();
   });
 });

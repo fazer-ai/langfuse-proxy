@@ -31,6 +31,8 @@ export interface ParsedResponse {
   usage: Record<string, unknown> | null;
   raw: unknown;
   toolCalls?: ToolCall[];
+  /** Tier the call was served at, when the provider says so. */
+  serviceTier?: string;
   /** Failure the provider reported inside a 200 response. */
   error?: string;
 }

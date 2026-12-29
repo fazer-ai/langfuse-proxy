@@ -5,6 +5,8 @@ export interface ModelPrice {
   input?: number;
   cachedInput?: number;
   cacheWrite?: number;
+  /** Anthropic one-hour cache, dearer than the five-minute one. */
+  cacheWrite1h?: number;
   output?: number;
   audioMinute?: number;
 }
@@ -14,6 +16,7 @@ export interface TokenUsage {
   inputTokens: number;
   cachedInputTokens: number;
   cacheWriteTokens: number;
+  cacheWrite1hTokens: number;
   /** Includes reasoning tokens. */
   outputTokens: number;
   audioSeconds: number;
@@ -42,6 +45,7 @@ const PRICE_KEYS = [
   "input",
   "cachedInput",
   "cacheWrite",
+  "cacheWrite1h",
   "output",
   "audioMinute",
 ];
@@ -88,10 +92,19 @@ export function normalizeUsage(
   if (!usage) return null;
 
   if (provider === "anthropic") {
+    const oneHour = nested(
+      usage,
+      "cache_creation",
+      "ephemeral_1h_input_tokens",
+    );
     return {
       inputTokens: num(usage.input_tokens),
       cachedInputTokens: num(usage.cache_read_input_tokens),
-      cacheWriteTokens: num(usage.cache_creation_input_tokens),
+      cacheWriteTokens: Math.max(
+        0,
+        num(usage.cache_creation_input_tokens) - oneHour,
+      ),
+      cacheWrite1hTokens: oneHour,
       outputTokens: num(usage.output_tokens),
       audioSeconds: 0,
     };
@@ -100,9 +113,12 @@ export function normalizeUsage(
   if (provider === "gemini") {
     const cached = num(usage.cachedContentTokenCount);
     return {
-      inputTokens: Math.max(0, num(usage.promptTokenCount) - cached),
+      inputTokens:
+        Math.max(0, num(usage.promptTokenCount) - cached) +
+        num(usage.toolUsePromptTokenCount),
       cachedInputTokens: cached,
       cacheWriteTokens: 0,
+      cacheWrite1hTokens: 0,
       outputTokens:
         num(usage.candidatesTokenCount) + num(usage.thoughtsTokenCount),
       audioSeconds: 0,
@@ -120,6 +136,7 @@ export function normalizeUsage(
     inputTokens: Math.max(0, input - cached),
     cachedInputTokens: cached,
     cacheWriteTokens: 0,
+    cacheWrite1hTokens: 0,
     outputTokens: num(usage.completion_tokens) || num(usage.output_tokens),
     audioSeconds: num(usage.seconds),
   };
@@ -139,6 +156,50 @@ function findPrice(
   );
 }
 
+type Fields = Record<string, unknown> | null | undefined;
+
+const STANDARD_TIERS = ["standard", "default", "auto", "on_demand"];
+// Tools the provider runs and charges per use, on top of the tokens.
+const PAID_TOOL =
+  /^(web_search|file_search|code_interpreter|code_execution|image_generation|shell|google_?(search|maps)|enterprise_?web_?search|url_?context)/i;
+
+function hasPaidTool(tools: unknown): boolean {
+  if (!Array.isArray(tools)) return false;
+  return tools.some((tool: Fields) => {
+    if (!tool || typeof tool !== "object") return false;
+    // Gemini has no type: the tool is the key
+    const names =
+      typeof tool.type === "string" ? [tool.type] : Object.keys(tool);
+    return names.some((name) => PAID_TOOL.test(name));
+  });
+}
+
+/**
+ * Whether the token prices alone tell the cost. False for another service tier,
+ * fast mode, regional inference or a tool with a fee of its own.
+ */
+export function isStandardRate(
+  request: unknown,
+  parsed: ParsedResponse | undefined,
+): boolean {
+  const body = request as Fields;
+  const usage = parsed?.usage;
+  const tier =
+    parsed?.serviceTier ??
+    usage?.service_tier ??
+    body?.service_tier ??
+    body?.serviceTier;
+  if (tier && !STANDARD_TIERS.includes(String(tier).toLowerCase()))
+    return false;
+  if (usage?.speed && usage.speed !== "standard") return false;
+  if (usage?.inference_geo === "us") return false;
+  return !(
+    body?.web_search_options ||
+    hasPaidTool(body?.tools) ||
+    hasPaidTool((parsed?.raw as Fields)?.tools)
+  );
+}
+
 /** Null when any billed bucket has no known price, never a partial sum. */
 export function computeCostUsd(
   model: string | null,
@@ -151,8 +212,9 @@ export function computeCostUsd(
 
   const buckets: [number, number | undefined][] = [
     [usage.inputTokens / 1e6, price.input],
-    [usage.cachedInputTokens / 1e6, price.cachedInput ?? price.input],
-    [usage.cacheWriteTokens / 1e6, price.cacheWrite ?? price.input],
+    [usage.cachedInputTokens / 1e6, price.cachedInput],
+    [usage.cacheWriteTokens / 1e6, price.cacheWrite],
+    [usage.cacheWrite1hTokens / 1e6, price.cacheWrite1h],
     [usage.outputTokens / 1e6, price.output],
     [usage.audioSeconds / 60, price.audioMinute],
   ];

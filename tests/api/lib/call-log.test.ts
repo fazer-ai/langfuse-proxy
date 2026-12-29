@@ -12,7 +12,10 @@ import { Elysia } from "elysia";
 import { anthropicController } from "@/api/features/anthropic/anthropic.controller";
 import { geminiController } from "@/api/features/gemini/gemini.controller";
 import { proxyController } from "@/api/features/proxy/proxy.controller";
-import { reportCall } from "@/api/features/proxy/proxy.telemetry";
+import {
+  reportCall,
+  reportFailedCall,
+} from "@/api/features/proxy/proxy.telemetry";
 import type { ProxyRequestContext } from "@/api/features/proxy/proxy.types";
 import { omitBinary, splitForLog } from "@/api/lib/call-log";
 import logger from "@/api/lib/logger";
@@ -431,6 +434,134 @@ describe("answers that are not a plain finished text", () => {
         ? JSON.parse(toolCall.arguments)
         : toolCall.arguments;
     expect(parsed).toEqual({ cidade: "Bauru" });
+  });
+
+  test.each([
+    ["flex request", { service_tier: "flex" }, {}],
+    ["priority answer", {}, { service_tier: "priority" }],
+    ["paid tool", { tools: [{ type: "web_search_preview" }] }, {}],
+    ["search model", { web_search_options: {} }, {}],
+  ])("another rate is not guessed: %s", async (_, request, answer) => {
+    const body = JSON.stringify({ model: "gpt-5.2", usage, ...answer });
+    const requestBody = JSON.stringify({ model: "gpt-5.2", ...request });
+    const entry = await report([body], { ...json, requestBody });
+    expect(entry?.cost_usd).toBeUndefined();
+    expect(entry).toMatchObject({ unpriced: true, input_tokens: 1000 });
+  });
+
+  test("the tier that served the call wins over the requested one", async () => {
+    const entry = await report(
+      [sse({ model: "gpt-5.2", service_tier: "default", choices: [], usage })],
+      {
+        requestBody:
+          '{"service_tier":"priority","tools":[{"type":"function"}]}',
+      },
+    );
+    expect(entry).toMatchObject({ cost_usd: 0.00315, unpriced: false });
+  });
+
+  test.each([
+    "/v1/chat/completions/chatcmpl-1",
+    "/v1/threads/t1/runs/r1",
+    "/v1/responses/r1/cancel",
+    "/v1/fine_tuning/jobs",
+    "/v1beta/models/gemini-x:countTokens",
+  ])("a management POST is not billed: %s", async (path) => {
+    const body = JSON.stringify({ model: "gpt-5.2", usage });
+    const entry = await report([body], { ...json, path });
+    expect(entry?.unpriced).toBe(false);
+    expect(entry?.cost_usd).toBeUndefined();
+    expect(entry?.input_tokens).toBeUndefined();
+  });
+
+  test.each([
+    "/v1/responses",
+    "/v1/embeddings",
+    "/v1/audio/transcriptions",
+    "/deepseek/v1/chat/completions",
+    "/v1/threads/t1/runs",
+    "/v1beta/models/gemini-x:streamGenerateContent",
+  ])("a generating POST without usage is flagged: %s", async (path) => {
+    expect((await report(["{}"], { ...json, path }))?.unpriced).toBe(true);
+  });
+
+  test.each([
+    [
+      "completions",
+      sse({ choices: [{ text: "o" }] }, { choices: [{ text: "i" }] }),
+    ],
+    [
+      "transcription",
+      sse(
+        { type: "transcript.text.delta", delta: "o" },
+        { type: "transcript.text.delta", delta: "i" },
+        { type: "transcript.text.done", text: "oi" },
+      ),
+    ],
+  ])("logs the streamed text of %s", async (_, body) => {
+    await report([body]);
+    expect(contentOf("output")).toBe("oi");
+  });
+
+  test("an answer no parser knows is logged as it came", async () => {
+    await report([sse({ choices: [{ delta: { refusal: "não posso" } }] })]);
+    expect(contentOf("output")).toContain("não posso");
+  });
+
+  test("keeps the usage of a JSON answer over the size limit", async () => {
+    config.telemetryMaxBodyBytes = 200;
+    const entry = await report(
+      [
+        '{"data":[',
+        ...Array(500).fill(`{"embedding":[${"0.1,".repeat(99)}0.1]},`),
+        '{"embedding":[1]}],"model":"text-embedding-3-large","usage":{"prompt_tokens":1000000,"total_tokens":1000000}}',
+      ],
+      {
+        ...json,
+        path: "/v1/embeddings",
+        requestBody: '{"model":"text-embedding-3-large"}',
+      },
+    );
+    config.telemetryMaxBodyBytes = original.telemetryMaxBodyBytes;
+    expect(entry).toMatchObject({ cost_usd: 0.13, unpriced: false });
+  });
+
+  test("a cut answer does not carry its image to the log", async () => {
+    await report([`{"data":[{"b64_json":"${"A".repeat(5000)}`], {
+      ...json,
+      path: "/v1/images/generations",
+    });
+    expect(contentOf("output")).toBe(
+      '{"data":[{"b64_json":"[binary, 5000 base64 chars]',
+    );
+  });
+
+  test("keeps the message of a Gemini error sent as an array", async () => {
+    const entry = await report(['[{"error":{"message":"quota"}}]'], {
+      ...json,
+      provider: "gemini",
+      statusCode: 429,
+    });
+    expect(entry).toMatchObject({ is_error: true, error: "quota" });
+  });
+
+  test.each([
+    ["client gone", true, false, false, true],
+    ["timeout", false, true, true, true],
+    ["refused", false, false, true, false],
+  ])("no headers: %s", (_, gone, isTimeout, isError, unpriced) => {
+    reportFailedCall({
+      traceId: "t",
+      startTime: performance.now(),
+      method: "POST",
+      path: "/v1/chat/completions",
+      requestBody: '{"model":"gpt-5.2"}',
+      provider: "openai",
+      clientSignal: gone ? AbortSignal.abort() : undefined,
+      isTimeout,
+      error: "x",
+    });
+    expect(lines("llm_call")[0]).toMatchObject({ is_error: isError, unpriced });
   });
 
   test("Gemini: model from the URL and no embedding vectors", async () => {

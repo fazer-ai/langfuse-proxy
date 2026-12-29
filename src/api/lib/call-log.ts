@@ -4,7 +4,11 @@ import type {
   ProxyRequestContext,
 } from "@/api/features/proxy/proxy.types";
 import logger from "@/api/lib/logger";
-import { computeCostUsd, normalizeUsage } from "@/api/lib/pricing";
+import {
+  computeCostUsd,
+  isStandardRate,
+  normalizeUsage,
+} from "@/api/lib/pricing";
 import config from "@/config";
 
 // NOTE: Docker splits a log line at 16 KB and collectors do not join the pieces
@@ -46,10 +50,11 @@ export function omitBinary(value: unknown): unknown {
     if (value.length < MIN_BINARY_CHARS) return value;
     const dataUrl = value.match(/^data:([^;,]{1,100})[^,]{0,100};base64,/);
     if (dataUrl) return `[${dataUrl[1]}, ${value.length} base64 chars]`;
-    if (/^[A-Za-z0-9+/_-]+={0,2}$/.test(value)) {
-      return `[binary, ${value.length} base64 chars]`;
-    }
-    return value;
+    // Also inside a longer text, such as a JSON answer cut by the size limit.
+    return value.replace(
+      /[A-Za-z0-9+/_-]{1000,}={0,2}/g,
+      (match) => `[binary, ${match.length} base64 chars]`,
+    );
   }
   if (Array.isArray(value)) return value.map(omitBinary);
   if (value && typeof value === "object") {
@@ -87,8 +92,10 @@ function requestedModel(input: unknown, path: string): string | null {
   return path.match(/\/models\/([^:/]+):/)?.[1] ?? null;
 }
 
-const FREE_ENDPOINTS =
-  /\/(files|uploads|moderations|vector_stores|count_tokens|input_tokens)\b|:countTokens$/;
+// The catch-all also forwards reads and management calls, and those answer with
+// the stored object and its old usage. Only these endpoints bill a call.
+const GENERATES =
+  /\/(chat\/completions|completions|responses|responses\/compact|messages|embeddings|rerank|audio\/(speech|transcriptions|translations)|images\/(generations|edits|variations)|videos|threads\/([^/]+\/)?runs)\/?$|:(streamGenerateContent|generateContent|embedContent|batchEmbedContents|predict|predictLongRunning)$/;
 const EMBEDDINGS = /\/embeddings$|:(batchE|e)mbedContents?$/;
 
 export interface CallLogEntry {
@@ -114,17 +121,21 @@ export function logCall(entry: CallLogEntry): void {
   // The consumer picks x-request-id, so two calls may share one.
   const callId = crypto.randomUUID();
   const model = parsed?.model ?? requestedModel(input, ctx.path);
-  // Only a POST generates: reading a stored response returns its old usage.
-  const generates = ctx.method === "POST" && !FREE_ENDPOINTS.test(ctx.path);
+  const generates = ctx.method === "POST" && GENERATES.test(ctx.path);
   const usage = generates
     ? normalizeUsage(parsed?.usage ?? null, ctx.provider)
     : null;
   // A call cut midway carries partial usage at best.
   const isPartial = entry.interrupted || Boolean(parsed?.error);
-  const cost = isPartial
-    ? null
-    : computeCostUsd(model, usage, config.modelPrices);
-  const wasServed = ctx.statusCode !== undefined && ctx.statusCode < 400;
+  const cost =
+    isPartial || !isStandardRate(input, parsed)
+      ? null
+      : computeCostUsd(model, usage, config.modelPrices);
+  // With no status, the provider may still have billed a call cut while waiting.
+  const wasServed =
+    ctx.statusCode === undefined
+      ? entry.interrupted === true
+      : ctx.statusCode < 400;
   const metadata = ctx.langfuseMetadata;
 
   logger.info(
@@ -147,7 +158,9 @@ export function logCall(entry: CallLogEntry): void {
       duration_ms: Math.round(entry.durationMs),
       input_tokens: usage?.inputTokens,
       cached_input_tokens: usage?.cachedInputTokens,
-      cache_write_tokens: usage?.cacheWriteTokens,
+      cache_write_tokens: usage
+        ? usage.cacheWriteTokens + usage.cacheWrite1hTokens
+        : undefined,
       output_tokens: usage?.outputTokens,
       audio_seconds: usage?.audioSeconds || undefined,
       cost_usd: cost ?? undefined,

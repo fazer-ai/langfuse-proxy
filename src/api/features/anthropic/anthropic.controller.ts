@@ -171,6 +171,8 @@ export const anthropicController = new Elysia({ prefix: "/v1" }).all(
         path: "/v1/messages",
         requestBody: bodyTextForTelemetry || "",
         error: message,
+        isTimeout,
+        clientSignal: request.signal,
       });
       return jsonError(message, "server_error", code, 502);
     }

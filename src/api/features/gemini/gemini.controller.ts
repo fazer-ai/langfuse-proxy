@@ -179,6 +179,8 @@ export const geminiController = new Elysia().all(
         path: `/v1beta/${path}`,
         requestBody: bodyTextForTelemetry || "",
         error: message,
+        isTimeout,
+        clientSignal: request.signal,
       });
       return jsonError(message, "server_error", code, 502);
     }

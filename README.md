@@ -263,11 +263,13 @@ Leave `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` empty to disable telemetry
 - `metrics`: an `llm_call` line with user, model, status, error, `duration_ms`, `ttfb_ms`, tokens and `cost_usd`. No prompt and no answer.
 - `content`: the same line, plus the prompt and the answer in `llm_content` lines tied by `call_id`. Docker splits log lines at 16 KB, so long text goes out in numbered parts (`part`, `parts`). Inline images, audio and embedding vectors are left out. **This writes your users' messages to the logs.**
 
-Cost comes from a built-in price table. A call whose cost cannot be known (a model without a price, an interrupted stream, an answer without usage) is logged with `unpriced: true` and no `cost_usd`. Set its price, or override one, with `MODEL_PRICES`:
+Cost comes from a built-in price table. A call whose cost cannot be known (a model without a price, an interrupted call, an answer without usage, a service tier other than the standard one, a tool the provider charges per use) is logged with `unpriced: true` and no `cost_usd`. Set its price, or override one, with `MODEL_PRICES`:
 
 ```env
 MODEL_PRICES={"my-model":{"input":1,"cachedInput":0.1,"cacheWrite":1.25,"output":4}}
 ```
+
+Only endpoints that generate are priced: reading or updating a stored answer has no cost, tokens or `unpriced`. A kind of token the call used and the price does not list (`cachedInput`, `cacheWrite`, `cacheWrite1h`) also makes it `unpriced`.
 
 Prices are USD per one million tokens, except `audioMinute`, in USD per minute of audio.
 

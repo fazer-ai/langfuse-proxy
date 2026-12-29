@@ -13,7 +13,9 @@ import {
   consumeStream,
   errorMessage,
   parseJSONResponse,
+  parseSSEEvents,
   parseSSEResponse,
+  usageFromTail,
 } from "./proxy.stream";
 import type { ParsedResponse, ProxyRequestContext } from "./proxy.types";
 
@@ -126,6 +128,10 @@ export async function reportCall(
       )(ctx.isStreaming && tail ? `${text}\n${tail}` : text)
     : { model: null, content: null, usage: null, raw: null };
 
+  if (!parsed.usage && !ctx.isStreaming && tail) {
+    parsed.usage = usageFromTail(tail);
+  }
+
   let input: unknown;
   try {
     input = ctx.requestBody ? JSON.parse(ctx.requestBody) : undefined;
@@ -142,6 +148,7 @@ export async function reportCall(
     isHttpError || Boolean(parsed.error) || (interrupted && !clientLeft);
   const failure = isHttpError
     ? (errorMessage((parsed.raw as { error?: unknown } | null)?.error) ??
+      parsed.error ??
       `HTTP ${ctx.statusCode}`)
     : (parsed.error ??
       (interrupted
@@ -152,13 +159,23 @@ export async function reportCall(
 
   const output = isHttpError ? parsed.raw : (parsed.content ?? parsed.raw);
 
+  // An answer no parser could read is logged as it came, never dropped.
+  const unreadAnswer = () => {
+    if (isTextResponse) return text;
+    if (ctx.isStreaming) {
+      const events = parseSSEEvents(text);
+      return events.length > 0 ? events : undefined;
+    }
+    return isJsonResponse && text ? text : undefined;
+  };
+
   logCall({
     ctx,
     input,
     parsed,
     output: parsed.toolCalls?.length
       ? { content: parsed.content, tool_calls: parsed.toolCalls }
-      : (output ?? (isTextResponse ? text : undefined)),
+      : (output ?? unreadAnswer()),
     durationMs: totalDurationMs,
     truncated,
     interrupted,
@@ -218,7 +235,8 @@ export function reportFailedCall(
     | "requestBody"
     | "method"
     | "provider"
-  > & { error: string },
+    | "clientSignal"
+  > & { error: string; isTimeout: boolean },
 ): void {
   let input: unknown;
   try {
@@ -226,12 +244,14 @@ export function reportFailedCall(
   } catch {
     /* non-JSON */
   }
+  const clientLeft = ctx.clientSignal?.aborted === true;
   logCall({
     ctx,
     input,
     durationMs: performance.now() - ctx.startTime,
-    isError: true,
-    error: ctx.error,
+    interrupted: clientLeft || ctx.isTimeout,
+    isError: !clientLeft,
+    error: clientLeft ? "Client disconnected" : ctx.error,
   });
 
   const langfuse = getLangfuseClient();
