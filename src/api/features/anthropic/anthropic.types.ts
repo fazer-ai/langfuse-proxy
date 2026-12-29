@@ -1,6 +1,9 @@
 export interface AnthropicContentBlock {
   type: string;
   text?: string;
+  id?: string;
+  name?: string;
+  input?: unknown;
 }
 
 export interface AnthropicUsage {

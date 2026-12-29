@@ -136,3 +136,12 @@ describe("parseGeminiJSONResponse", () => {
     expect(result.raw).toBeNull();
   });
 });
+
+test("an array answer keeps its raw body for the trace", () => {
+  const chunks = [
+    { candidates: [{ content: { parts: [{ functionCall: { name: "f" } }] } }] },
+  ];
+  const parsed = parseGeminiJSONResponse(JSON.stringify(chunks));
+  expect(parsed.raw).toEqual(chunks);
+  expect(parsed.toolCalls).toHaveLength(1);
+});

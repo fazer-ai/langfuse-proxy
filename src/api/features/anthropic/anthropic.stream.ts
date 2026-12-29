@@ -1,4 +1,8 @@
-import type { ParsedResponse } from "@/api/features/proxy/proxy.types";
+import { errorMessage } from "@/api/features/proxy/proxy.stream";
+import type {
+  ParsedResponse,
+  ToolCall,
+} from "@/api/features/proxy/proxy.types";
 import type { AnthropicMessagesResponse } from "./anthropic.types";
 
 /**
@@ -14,6 +18,8 @@ export function parseAnthropicSSEResponse(raw: string): ParsedResponse {
   let model: string | null = null;
   let usage: ParsedResponse["usage"] = null;
   const contentParts: string[] = [];
+  const toolCalls = new Map<number, ToolCall & { arguments: string }>();
+  let error: string | undefined;
   let currentEvent = "";
 
   for (const line of lines) {
@@ -42,6 +48,20 @@ export function parseAnthropicSSEResponse(raw: string): ParsedResponse {
         contentParts.push(data.delta.text);
       }
 
+      if (
+        currentEvent === "content_block_start" &&
+        data.content_block?.type === "tool_use"
+      ) {
+        const { id, name } = data.content_block;
+        toolCalls.set(data.index, { id, name, arguments: "" });
+      }
+      const toolCall = toolCalls.get(data.index);
+      if (data.delta?.type === "input_json_delta" && toolCall) {
+        toolCall.arguments += data.delta.partial_json ?? "";
+      }
+
+      if (currentEvent === "error") error = errorMessage(data.error ?? data);
+
       // message_delta usage is cumulative and contains output_tokens
       if (currentEvent === "message_delta" && data.usage) {
         usage = { ...usage, ...data.usage };
@@ -56,6 +76,8 @@ export function parseAnthropicSSEResponse(raw: string): ParsedResponse {
     content: contentParts.length > 0 ? contentParts.join("") : null,
     usage,
     raw: null,
+    toolCalls: [...toolCalls.values()],
+    error,
   };
 }
 
@@ -76,6 +98,9 @@ export function parseAnthropicJSONResponse(raw: string): ParsedResponse {
       content,
       usage: data.usage ? { ...data.usage } : null,
       raw: data,
+      toolCalls: data.content
+        ?.filter((block) => block.type === "tool_use")
+        .map(({ id, name, input }) => ({ id, name, arguments: input })),
     };
   } catch {
     return { model: null, content: null, usage: null, raw: null };

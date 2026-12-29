@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
 import Elysia from "elysia";
 import {
-  reportErrorToLangfuse,
-  reportToLangfuse,
+  reportCall,
+  reportFailedCall,
 } from "@/api/features/proxy/proxy.telemetry";
 import type { ProxyRequestContext } from "@/api/features/proxy/proxy.types";
 import { jsonError, timingSafeEqual } from "@/api/lib/http";
@@ -168,12 +168,19 @@ export const geminiController = new Elysia().all(
         : "Upstream connection failed";
       const code = isTimeout ? "timeout" : "connection_error";
       logger.error({ err, upstreamUrl }, message);
-      reportErrorToLangfuse({
+      reportFailedCall({
+        method: request.method,
         traceId,
+        sessionId,
+        userId,
+        langfuseMetadata,
+        provider: "gemini",
         startTime,
         path: `/v1beta/${path}`,
         requestBody: bodyTextForTelemetry || "",
         error: message,
+        isTimeout,
+        clientSignal: request.signal,
       });
       return jsonError(message, "server_error", code, 502);
     }
@@ -212,10 +219,11 @@ export const geminiController = new Elysia().all(
       isStreaming,
       statusCode: upstreamRes.status,
       latencyMs,
+      clientSignal: request.signal,
       provider: "gemini",
     };
-    reportToLangfuse(telemetryStream, ctx).catch((err) =>
-      logger.error({ err }, "Langfuse telemetry failed"),
+    reportCall(telemetryStream, ctx).catch((err) =>
+      logger.error({ err }, "Telemetry failed"),
     );
 
     // 9. Return response immediately

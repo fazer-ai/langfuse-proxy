@@ -1,5 +1,6 @@
 export interface GeminiPart {
   text?: string;
+  functionCall?: { id?: string; name?: string; args?: unknown };
 }
 
 export interface GeminiContent {

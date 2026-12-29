@@ -7,7 +7,7 @@ import {
 } from "@/api/lib/langfuse-headers";
 import logger from "@/api/lib/logger";
 import config from "@/config";
-import { reportErrorToLangfuse, reportToLangfuse } from "./proxy.telemetry";
+import { reportCall, reportFailedCall } from "./proxy.telemetry";
 import type { ProxyRequestContext } from "./proxy.types";
 
 function injectStreamUsage(bodyText: string): string {
@@ -206,12 +206,19 @@ function createOpenAICompatibleProxy({
           : "Upstream connection failed";
         const code = isTimeout ? "timeout" : "connection_error";
         logger.error({ err, upstreamUrl }, message);
-        reportErrorToLangfuse({
+        reportFailedCall({
+          method: request.method,
           traceId,
+          sessionId,
+          userId,
+          langfuseMetadata,
+          provider,
           startTime,
           path: requestPath,
           requestBody: bodyTextForTelemetry || "",
           error: message,
+          isTimeout,
+          clientSignal: request.signal,
         });
         return jsonError(message, "server_error", code, 502);
       }
@@ -254,10 +261,11 @@ function createOpenAICompatibleProxy({
         isStreaming,
         statusCode: upstreamRes.status,
         latencyMs,
+        clientSignal: request.signal,
         provider,
       };
-      reportToLangfuse(telemetryStream, ctx).catch((err) =>
-        logger.error({ err }, "Langfuse telemetry failed"),
+      reportCall(telemetryStream, ctx).catch((err) =>
+        logger.error({ err }, "Telemetry failed"),
       );
 
       // 9. Return response immediately

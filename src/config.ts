@@ -1,5 +1,6 @@
 import type { LevelWithSilentOrString } from "pino";
 import packageInfo from "@/../package.json";
+import { parseModelPrices } from "@/api/lib/pricing";
 
 const {
   NODE_ENV,
@@ -20,7 +21,20 @@ const {
   GEMINI_API_KEY,
   DEEPSEEK_BASE_URL,
   DEEPSEEK_API_KEY,
+  CALL_LOG,
+  MODEL_PRICES,
 } = process.env;
+
+const CALL_LOG_MODES = ["off", "metrics", "content"] as const;
+type CallLogMode = (typeof CALL_LOG_MODES)[number];
+
+function parseCallLog(raw: string | undefined): CallLogMode {
+  const mode = (raw?.trim() || "off") as CallLogMode;
+  if (!CALL_LOG_MODES.includes(mode)) {
+    throw new Error(`CALL_LOG must be one of: ${CALL_LOG_MODES.join(", ")}`);
+  }
+  return mode;
+}
 
 const config = {
   packageInfo: {
@@ -47,6 +61,8 @@ const config = {
   geminiApiKey: GEMINI_API_KEY || "",
   deepseekBaseUrl: DEEPSEEK_BASE_URL || "https://api.deepseek.com",
   deepseekApiKey: DEEPSEEK_API_KEY || "",
+  callLog: parseCallLog(CALL_LOG),
+  modelPrices: parseModelPrices(MODEL_PRICES),
 };
 
 export default config;
