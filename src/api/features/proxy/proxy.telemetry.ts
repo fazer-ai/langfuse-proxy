@@ -6,6 +6,7 @@ import {
   parseGeminiJSONResponse,
   parseGeminiSSEResponse,
 } from "@/api/features/gemini/gemini.stream";
+import { logCall } from "@/api/lib/call-log";
 import { getLangfuseClient } from "@/api/lib/langfuse";
 import config from "@/config";
 import {
@@ -96,12 +97,12 @@ function selectParser(
   }
 }
 
-export async function reportToLangfuse(
+export async function reportCall(
   telemetryStream: ReadableStream<Uint8Array>,
   ctx: ProxyRequestContext,
 ): Promise<void> {
   const langfuse = getLangfuseClient();
-  if (!langfuse) {
+  if (!langfuse && config.callLog === "off") {
     // Must still drain the stream to avoid backpressure on the client
     await consumeStream(telemetryStream, 0);
     return;
@@ -133,6 +134,20 @@ export async function reportToLangfuse(
       ? (parsed.raw as Record<string, Record<string, string>>)?.error?.message
       : undefined;
 
+  const output = isError ? parsed.raw : (parsed.content ?? parsed.raw);
+
+  logCall({
+    ctx,
+    input,
+    parsed,
+    output: output ?? (isError ? text : undefined),
+    durationMs: totalDurationMs,
+    truncated,
+    isError,
+    error: errorMessage,
+  });
+  if (!langfuse) return;
+
   const tags = [...detectTags(ctx.path, input), ...(ctx.langfuseTags ?? [])];
 
   const trace = langfuse.trace({
@@ -141,7 +156,7 @@ export async function reportToLangfuse(
     userId: ctx.userId || undefined,
     name: ctx.path,
     input,
-    output: isError ? parsed.raw : (parsed.content ?? parsed.raw),
+    output,
     ...(tags.length > 0 ? { tags } : {}),
     metadata: {
       ...ctx.langfuseMetadata,
@@ -158,7 +173,7 @@ export async function reportToLangfuse(
     name: parsed.model || ctx.path,
     model: parsed.model || undefined,
     input,
-    output: isError ? parsed.raw : (parsed.content ?? parsed.raw),
+    output,
     ...(isError
       ? { level: "ERROR" as const, statusMessage: errorMessage }
       : {}),
@@ -174,22 +189,36 @@ export async function reportToLangfuse(
   });
 }
 
-export function reportErrorToLangfuse(ctx: {
-  traceId: string;
-  startTime: number;
-  path: string;
-  requestBody: string;
-  error: string;
-}): void {
-  const langfuse = getLangfuseClient();
-  if (!langfuse) return;
-  const trace = langfuse.trace({ id: ctx.traceId, name: ctx.path });
+export function reportFailedCall(
+  ctx: Pick<
+    ProxyRequestContext,
+    | "traceId"
+    | "sessionId"
+    | "userId"
+    | "langfuseMetadata"
+    | "startTime"
+    | "path"
+    | "requestBody"
+    | "provider"
+  > & { error: string },
+): void {
   let input: unknown;
   try {
     input = JSON.parse(ctx.requestBody);
   } catch {
     /* non-JSON */
   }
+  logCall({
+    ctx,
+    input,
+    durationMs: performance.now() - ctx.startTime,
+    isError: true,
+    error: ctx.error,
+  });
+
+  const langfuse = getLangfuseClient();
+  if (!langfuse) return;
+  const trace = langfuse.trace({ id: ctx.traceId, name: ctx.path });
   trace.generation({
     name: ctx.path,
     input,

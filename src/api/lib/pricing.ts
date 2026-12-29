@@ -1,0 +1,165 @@
+import type { ParsedResponse } from "@/api/features/proxy/proxy.types";
+
+/** USD per one million tokens, or per minute of audio. */
+export interface ModelPrice {
+  input?: number;
+  cachedInput?: number;
+  cacheWrite?: number;
+  output?: number;
+  audioMinute?: number;
+}
+
+export interface TokenUsage {
+  /** Input tokens billed at full price: cached reads and cache writes are apart. */
+  inputTokens: number;
+  cachedInputTokens: number;
+  cacheWriteTokens: number;
+  /** Includes reasoning tokens. */
+  outputTokens: number;
+  audioSeconds: number;
+}
+
+const DEFAULT_PRICES: Record<string, ModelPrice> = {
+  "gpt-4o": { input: 2.5, cachedInput: 1.25, output: 10 },
+  "gpt-4o-mini": { input: 0.15, cachedInput: 0.075, output: 0.6 },
+  "gpt-4.1": { input: 2, cachedInput: 0.5, output: 8 },
+  "gpt-4.1-mini": { input: 0.4, cachedInput: 0.1, output: 1.6 },
+  "gpt-4.1-nano": { input: 0.1, cachedInput: 0.025, output: 0.4 },
+  "gpt-5": { input: 1.25, cachedInput: 0.125, output: 10 },
+  "gpt-5-mini": { input: 0.25, cachedInput: 0.025, output: 2 },
+  "gpt-5-nano": { input: 0.05, cachedInput: 0.005, output: 0.4 },
+  "gpt-5.1": { input: 1.25, cachedInput: 0.125, output: 10 },
+  "gpt-5.2": { input: 1.75, cachedInput: 0.175, output: 14 },
+  "gpt-5.4-mini": { input: 0.75, cachedInput: 0.075, output: 4.5 },
+  "gpt-5.4-nano": { input: 0.2, cachedInput: 0.02, output: 1.25 },
+  "text-embedding-3-large": { input: 0.13 },
+  "text-embedding-3-small": { input: 0.02 },
+  "whisper-1": { audioMinute: 0.006 },
+};
+
+const PRICE_KEYS = [
+  "input",
+  "cachedInput",
+  "cacheWrite",
+  "output",
+  "audioMinute",
+];
+
+/** Throws on malformed input: a typo here would silently misprice every call. */
+export function parseModelPrices(
+  raw: string | undefined,
+): Record<string, ModelPrice> {
+  if (!raw) return {};
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("MODEL_PRICES must be a JSON object");
+  }
+  for (const [model, price] of Object.entries(parsed)) {
+    const valid =
+      price &&
+      typeof price === "object" &&
+      Object.entries(price).length > 0 &&
+      Object.entries(price).every(
+        ([key, value]) =>
+          PRICE_KEYS.includes(key) &&
+          typeof value === "number" &&
+          Number.isFinite(value) &&
+          value >= 0,
+      );
+    if (!valid) throw new Error(`MODEL_PRICES: invalid price for "${model}"`);
+  }
+  return parsed as Record<string, ModelPrice>;
+}
+
+function num(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function nested(usage: Record<string, unknown>, key: string, field: string) {
+  return num((usage[key] as Record<string, unknown> | undefined)?.[field]);
+}
+
+/** Reads the usage object of any supported provider into disjoint buckets. */
+export function normalizeUsage(
+  usage: ParsedResponse["usage"],
+  provider: string | undefined,
+): TokenUsage | null {
+  if (!usage) return null;
+
+  if (provider === "anthropic") {
+    return {
+      inputTokens: num(usage.input_tokens),
+      cachedInputTokens: num(usage.cache_read_input_tokens),
+      cacheWriteTokens: num(usage.cache_creation_input_tokens),
+      outputTokens: num(usage.output_tokens),
+      audioSeconds: 0,
+    };
+  }
+
+  if (provider === "gemini") {
+    const cached = num(usage.cachedContentTokenCount);
+    return {
+      inputTokens: Math.max(0, num(usage.promptTokenCount) - cached),
+      cachedInputTokens: cached,
+      cacheWriteTokens: 0,
+      outputTokens:
+        num(usage.candidatesTokenCount) + num(usage.thoughtsTokenCount),
+      audioSeconds: 0,
+    };
+  }
+
+  // OpenAI-compatible: chat completions and embeddings use prompt_tokens, the
+  // responses and transcription APIs use input_tokens.
+  const input = num(usage.prompt_tokens) || num(usage.input_tokens);
+  const cached =
+    nested(usage, "prompt_tokens_details", "cached_tokens") ||
+    nested(usage, "input_tokens_details", "cached_tokens") ||
+    num(usage.prompt_cache_hit_tokens);
+  return {
+    inputTokens: Math.max(0, input - cached),
+    cachedInputTokens: cached,
+    cacheWriteTokens: 0,
+    outputTokens: num(usage.completion_tokens) || num(usage.output_tokens),
+    audioSeconds: num(usage.seconds),
+  };
+}
+
+function findPrice(
+  model: string,
+  overrides: Record<string, ModelPrice>,
+): ModelPrice | undefined {
+  // gpt-5.2-2025-12-11 is priced as gpt-5.2
+  const undated = model.replace(/-\d{4}-\d{2}-\d{2}$/, "");
+  return (
+    overrides[model] ??
+    overrides[undated] ??
+    DEFAULT_PRICES[model] ??
+    DEFAULT_PRICES[undated]
+  );
+}
+
+/** Null when any billed bucket has no known price, never a partial sum. */
+export function computeCostUsd(
+  model: string | null,
+  usage: TokenUsage | null,
+  overrides: Record<string, ModelPrice>,
+): number | null {
+  if (!model || !usage) return null;
+  const price = findPrice(model, overrides);
+  if (!price) return null;
+
+  const buckets: [number, number | undefined][] = [
+    [usage.inputTokens / 1e6, price.input],
+    [usage.cachedInputTokens / 1e6, price.cachedInput ?? price.input],
+    [usage.cacheWriteTokens / 1e6, price.cacheWrite ?? price.input],
+    [usage.outputTokens / 1e6, price.output],
+    [usage.audioSeconds / 60, price.audioMinute],
+  ];
+  let total = 0;
+  for (const [quantity, unitPrice] of buckets) {
+    if (quantity === 0) continue;
+    if (unitPrice === undefined) return null;
+    total += quantity * unitPrice;
+  }
+  return Number(total.toFixed(9));
+}

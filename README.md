@@ -256,6 +256,21 @@ Set `TELEMETRY_MAX_BODY_BYTES` to limit how much response data is buffered for t
 
 Leave `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` empty to disable telemetry entirely.
 
+## Call log
+
+`CALL_LOG` writes one JSON line per request to stdout, so a log stack such as Loki and Grafana can show cost, latency and errors. It works with or without Langfuse, and needs `LOG_LEVEL` at `info` or lower.
+
+- `metrics`: an `llm_call` line with user, model, status, error, `duration_ms`, `ttfb_ms`, tokens and `cost_usd`. No prompt and no answer.
+- `content`: the same line, plus the prompt and the answer in `llm_content` lines tied by `call_id`. Docker splits log lines at 16 KB, so long text goes out in numbered parts (`part`, `parts`). Inline images, audio and embedding vectors are left out. **This writes your users' messages to the logs.**
+
+Cost comes from a built-in price table. A model it does not know is logged with `unpriced: true` and no `cost_usd`. Set its price, or override one, with `MODEL_PRICES`:
+
+```env
+MODEL_PRICES={"my-model":{"input":1,"cachedInput":0.1,"cacheWrite":1.25,"output":4}}
+```
+
+Prices are USD per one million tokens, except `audioMinute`, in USD per minute of audio.
+
 ## Environment Variables
 
 | Variable                   | Description                                                 | Default                                     |
@@ -283,6 +298,8 @@ Leave `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` empty to disable telemetry
 | `LANGFUSE_BASE_URL`        | Langfuse instance URL                                       | `https://cloud.langfuse.com`                |
 | `LANGFUSE_PUBLIC_KEY`      | Langfuse public key (empty = telemetry disabled)            | -                                           |
 | `LANGFUSE_SECRET_KEY`      | Langfuse secret key (empty = telemetry disabled)            | -                                           |
+| `CALL_LOG`                 | Call log on stdout: `off`, `metrics` or `content`           | `off`                                       |
+| `MODEL_PRICES`             | JSON with model prices, USD per 1M tokens (optional)        | -                                           |
 
 ## Deployment
 

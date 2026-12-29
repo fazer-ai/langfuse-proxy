@@ -19,6 +19,8 @@ This is a Bun + Elysia proxy service that forwards OpenAI-compatible API request
 - `src/api/features/gemini/` — Gemini `/v1beta/*` pass-through with provider-specific stream parsing
 - `src/api/features/health/` — `GET /api/health` with upstream reachability check
 - `src/api/lib/langfuse.ts` — Langfuse client singleton, no-ops when credentials not set
+- `src/api/lib/call-log.ts` — Optional `llm_call` / `llm_content` log lines (`CALL_LOG`), works with or without Langfuse
+- `src/api/lib/pricing.ts` — Usage normalization per provider and cost from the price table (`MODEL_PRICES` overrides it)
 - `src/api/lib/logger.ts` — Pino logger (pretty-print in dev, JSON in prod)
 - `src/app.ts` — Elysia app setup: logging, JSON error responses, route mounting
 - `src/config.ts` — All env vars parsed here, no env access elsewhere
@@ -37,6 +39,8 @@ This is a Bun + Elysia proxy service that forwards OpenAI-compatible API request
 - `UPSTREAM_API_KEY` overrides consumer's Authorization header if set
 - Request ID: preserves consumer's `X-Request-ID` or generates UUID, used as Langfuse trace ID
 - Client disconnect aborts upstream fetch via AbortController to prevent orphaned streams
+- Every call log line stays under 16 KB, where Docker splits lines: long content goes out as numbered `llm_content` parts
+- A model with no known price logs `unpriced: true` and no `cost_usd`, never zero
 - Non-JSON requests (multipart/binary) forwarded as raw streams, telemetry captures metadata only
 
 ## Code style
