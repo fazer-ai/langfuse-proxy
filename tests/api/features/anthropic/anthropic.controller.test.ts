@@ -69,6 +69,7 @@ beforeAll(() => {
               "Content-Type": "application/json",
               "request-id": "req_test",
               "anthropic-ratelimit-remaining": "99",
+              "retry-after": "11",
             },
           },
         );
@@ -469,7 +470,7 @@ describe("anthropicController", () => {
     expect(body).toContain("Hi!");
   });
 
-  test("forwards anthropic- prefixed response headers", async () => {
+  test("forwards anthropic- prefixed and retry-after response headers", async () => {
     const app = createApp();
     const res = await app.handle(
       new Request("http://localhost/v1/messages", {
@@ -488,6 +489,7 @@ describe("anthropicController", () => {
     );
 
     expect(res.headers.get("anthropic-ratelimit-remaining")).toBe("99");
+    expect(res.headers.get("retry-after")).toBe("11");
   });
 
   test("falls back to config anthropicVersion when not in request", async () => {

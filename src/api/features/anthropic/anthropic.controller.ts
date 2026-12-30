@@ -51,7 +51,11 @@ function buildUpstreamHeaders(
   return headers;
 }
 
-const FORWARDED_RESPONSE_HEADERS = ["content-type", "request-id"];
+const FORWARDED_RESPONSE_HEADERS = [
+  "content-type",
+  "request-id",
+  "retry-after",
+];
 const RESPONSE_HEADER_PREFIXES = ["anthropic-"];
 
 function buildResponseHeaders(
