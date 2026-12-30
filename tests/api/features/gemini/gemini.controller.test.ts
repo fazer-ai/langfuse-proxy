@@ -52,6 +52,7 @@ beforeAll(() => {
             headers: {
               "Content-Type": "application/json",
               "x-goog-safety-ratings": "test-value",
+              "retry-after": "13",
             },
           },
         );
@@ -509,7 +510,7 @@ describe("geminiController", () => {
     expect(body).toContain("Hi!");
   });
 
-  test("forwards x-goog-* response headers", async () => {
+  test("forwards x-goog-* and retry-after response headers", async () => {
     const app = createApp();
     const res = await app.handle(
       new Request(
@@ -528,6 +529,7 @@ describe("geminiController", () => {
     );
 
     expect(res.headers.get("x-goog-safety-ratings")).toBe("test-value");
+    expect(res.headers.get("retry-after")).toBe("13");
   });
 
   test("preserves query string (?alt=sse)", async () => {

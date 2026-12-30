@@ -34,7 +34,7 @@ beforeAll(() => {
 
       if (url.pathname === "/v1/models") {
         return new Response(JSON.stringify({ data: [] }), {
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", "retry-after": "7" },
         });
       }
 
@@ -90,6 +90,15 @@ describe("proxyController", () => {
     );
 
     expect(res.headers.get("x-request-id")).toBeTruthy();
+  });
+
+  test("forwards retry-after response header", async () => {
+    const app = createApp();
+    const res = await app.handle(
+      new Request("http://localhost/v1/models", { method: "GET" }),
+    );
+
+    expect(res.headers.get("retry-after")).toBe("7");
   });
 
   test("preserves x-request-id from consumer", async () => {

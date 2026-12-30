@@ -56,7 +56,7 @@ function buildUpstreamHeaders(
   return headers;
 }
 
-const FORWARDED_RESPONSE_HEADERS = ["content-type"];
+const FORWARDED_RESPONSE_HEADERS = ["content-type", "retry-after"];
 const RESPONSE_HEADER_PREFIXES = ["x-goog-"];
 
 function buildResponseHeaders(
